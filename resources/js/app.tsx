@@ -7,8 +7,6 @@ import AuthLayout from '@/layouts/auth-layout';
 import SettingsLayout from '@/layouts/settings/layout';
 import '@/lib/glass-mode';
 
-
-<div className="glass-card rounded-2xl p-4"> ... </div>
 const appName = import.meta.env.VITE_APP_NAME || 'Laravel';
 
 void createInertiaApp({
@@ -17,8 +15,12 @@ void createInertiaApp({
         switch (true) {
             case name === 'welcome' || name === 'landing':
                 return null;
-           case name === 'auth/login':
-                         return null;
+            case name === 'auth/login':
+                // The login page builds its own split-screen layout.
+                return null;
+            case name.startsWith('auth/'):
+                // TV Display pairing, forgot/reset password, 2FA, etc.
+                return AuthLayout;
             case name.startsWith('settings/'):
             case name.startsWith('teams/'):
                 return [AppLayout, SettingsLayout];
