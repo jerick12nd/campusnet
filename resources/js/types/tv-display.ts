@@ -31,6 +31,57 @@ export type TvAnalytics = Pick<
     'range' | 'days' | 'to' | 'has_data' | 'summary' | 'hourly' | 'weekday' | 'daily' | 'busiest' | 'top_interfaces'
 > & { wan: { configured: boolean } };
 
+export type TvOfficeStatus = 'active' | 'idle' | 'no_devices' | 'no_source';
+
+export type TvOffice = {
+    id: number;
+    name: string;
+    department: string | null;
+    members: number;
+    registered_devices: number;
+    online_devices: number;
+    offline_devices: number;
+    status: TvOfficeStatus;
+    last_seen_at: string | null;
+};
+
+export type TvOnlineMember = {
+    member_name: string;
+    office_name: string | null;
+    devices: string[];
+    device_count: number;
+    last_seen_at: string | null;
+};
+
+/** Slides 3 to 5. Office level only: no IP or MAC addresses, and website activity never names a person. */
+export type TvOfficeNetwork = {
+    connections: {
+        source: { enabled: boolean; last_run_at: string | null; stale: boolean; failing: boolean };
+        totals: { offices: number; online_devices: number; registered_devices: number; unidentified_online: number };
+        offices: TvOffice[];
+    };
+    members: {
+        summary: {
+            online_identified: number;
+            online_unidentified: number;
+            members: number;
+            registered_devices: number;
+            members_online: number;
+        };
+        online: TvOnlineMember[];
+    };
+    websites: {
+        from: string;
+        to: string;
+        has_data: boolean;
+        summary: { hits: number; domains: number; records: number };
+        top_domains: { domain: string; hits: number; clients: number }[];
+        by_office: { office_id: number | null; name: string; hits: number; domains: number }[];
+        trend: { day: string; hits: number }[];
+        source: { enabled: boolean; last_run_at: string | null };
+    };
+};
+
 export type TvData = {
     generated_at: string;
     campus_name: string;
@@ -81,6 +132,8 @@ export type TvData = {
     events: TvAlert[];
     /** null when the analytics could not be built; the wallboard then shows slide 1 only. */
     analytics: TvAnalytics | null;
+    /** null when the Office Network data could not be built; the wallboard then skips slides 3 to 5. */
+    office_network: TvOfficeNetwork | null;
 };
 
 export type TvPageProps = {

@@ -7,13 +7,18 @@ namespace App\Services;
 use App\Enums\AlertType;
 use App\Models\NetworkAlert;
 use App\Monitoring\MonitoringManager;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Throwable;
 
 /**
  * Payload for the TV wallboard. It reuses DashboardService and BandwidthAnalyticsService
  * (same data, same demo/real rules) and returns only what the screen shows. Nothing
- * sensitive is selected: no IP addresses, no SNMP credentials, no user data.
+ * sensitive is selected: no IP addresses, no MAC addresses, no SNMP credentials, no accounts.
+ *
+ * The Office Network slides add office-level numbers, and only the names of members who are
+ * online now (no hostnames, no IPs, no MACs). Website activity is office-level only: the
+ * wallboard never says which member or device visited which site.
  */
 final class TvDashboardService
 {
@@ -23,11 +28,25 @@ final class TvDashboardService
     /** The analytics queries scan days of samples, so they are cached; the live data is not. */
     private const ANALYTICS_CACHE_SECONDS = 60;
 
+    /** "Online now" changes by the minute, so the live Office Network numbers are cached only briefly. */
+    private const OFFICE_CACHE_SECONDS = 10;
+
+    /** The website report scans seven days of records, so it is cached longer. */
+    private const WEBSITE_CACHE_SECONDS = 60;
+
+    /** Rows that fit on one wallboard slide. */
+    private const OFFICE_LIMIT = 12;
+
+    private const MEMBER_LIMIT = 12;
+
     public function __construct(
         private readonly DashboardService $dashboard,
         private readonly BandwidthAnalyticsService $analytics,
         private readonly MonitoringManager $monitoring,
         private readonly SettingsService $settings,
+        private readonly OfficeConnectionService $offices,
+        private readonly ConnectedMemberService $members,
+        private readonly WebsiteActivityService $websites,
     ) {}
 
     /**
@@ -77,6 +96,139 @@ final class TvDashboardService
             ],
             'events' => $this->events($source),
             'analytics' => $this->analytics($source),
+            'office_network' => $this->officeNetwork(),
+        ];
+    }
+
+    /**
+     * Slides 3 to 5 of the wallboard. If anything fails the wallboard keeps working and
+     * simply has no Office Network slides (null).
+     *
+     * @return array<string, mixed>|null
+     */
+    private function officeNetwork(): ?array
+    {
+        try {
+            $live = Cache::remember(
+                'tv-display:office-network',
+                self::OFFICE_CACHE_SECONDS,
+                fn (): array => [
+                    'connections' => $this->connections(),
+                    'members' => $this->connectedMembers(),
+                ],
+            );
+
+            $websites = Cache::remember(
+                'tv-display:office-websites',
+                self::WEBSITE_CACHE_SECONDS,
+                fn (): array => $this->websiteActivity(),
+            );
+        } catch (Throwable $e) {
+            report($e);
+
+            return null;
+        }
+
+        return [...$live, 'websites' => $websites];
+    }
+
+    /**
+     * Slide 3: one card per office.
+     *
+     * @return array<string, mixed>
+     */
+    private function connections(): array
+    {
+        $overview = $this->offices->overview();
+
+        $offices = collect($overview['offices'])
+            ->sortBy([['online_devices', 'desc'], ['name', 'asc']])
+            ->take(self::OFFICE_LIMIT)
+            ->map(static fn (array $office): array => [
+                'id' => $office['id'],
+                'name' => $office['name'],
+                'department' => $office['department'],
+                'members' => $office['members'],
+                'registered_devices' => $office['registered_devices'],
+                'online_devices' => $office['online_devices'],
+                'offline_devices' => $office['offline_devices'],
+                'status' => $office['status'],
+                'last_seen_at' => $office['last_seen_at'],
+            ])
+            ->values()
+            ->all();
+
+        return [
+            'source' => $overview['source'],
+            'totals' => $overview['totals'],
+            'offices' => $offices,
+        ];
+    }
+
+    /**
+     * Slide 4: members with a device online right now, one row per member.
+     *
+     * @return array<string, mixed>
+     */
+    private function connectedMembers(): array
+    {
+        $onlineQuery = fn () => $this->members->query(['status' => 'online'])->whereNotNull('member_id');
+
+        $membersOnline = (int) $onlineQuery()->distinct()->count('member_id');
+
+        /** @var Collection<int, mixed> $sessions */
+        $sessions = $onlineQuery()->orderByDesc('last_seen_at')->limit(300)->get();
+
+        $rows = $sessions
+            ->groupBy('member_id')
+            ->map(static function (Collection $group): array {
+                $first = $group->first();
+
+                return [
+                    'member_name' => $first->member?->full_name,
+                    'office_name' => $first->office?->name,
+                    'devices' => $group
+                        ->map(static fn ($session): string => $session->registeredDevice?->device_type?->label() ?? 'Device')
+                        ->unique()
+                        ->values()
+                        ->all(),
+                    'device_count' => $group->count(),
+                    'last_seen_at' => $group->max('last_seen_at')?->toIso8601String(),
+                ];
+            })
+            ->filter(static fn (array $row): bool => $row['member_name'] !== null)
+            ->sortBy('member_name', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values();
+
+        return [
+            'summary' => [...$this->members->summary(), 'members_online' => $membersOnline],
+            'online' => $rows->take(self::MEMBER_LIMIT)->all(),
+        ];
+    }
+
+    /**
+     * Slide 5: website activity for the last seven days, by office. Nobody is named.
+     *
+     * @return array<string, mixed>
+     */
+    private function websiteActivity(): array
+    {
+        $filters = $this->websites->withDefaultRange([]);
+        $summary = $this->websites->summary($filters);
+        $sources = collect($this->websites->sources());
+
+        return [
+            'from' => $filters['from'],
+            'to' => $filters['to'],
+            'has_data' => $summary['records'] > 0,
+            'summary' => $summary,
+            'top_domains' => array_slice($this->websites->topDomains($filters), 0, 8),
+            'by_office' => array_slice($this->websites->byOffice($filters), 0, 6),
+            'trend' => $this->websites->trend($filters),
+            'source' => [
+                'enabled' => $sources->contains('is_enabled', true),
+                'last_run_at' => $sources->pluck('last_run_at')->filter()->max(),
+            ],
         ];
     }
 
