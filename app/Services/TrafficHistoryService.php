@@ -4,379 +4,279 @@ declare(strict_types=1);
 
 namespace App\Services;
 
-use App\Enums\AlertType;
-use App\Models\NetworkAlert;
+use App\Enums\InterfaceRole;
+use App\Enums\SampleStatus;
+use App\Models\NetworkInterface;
 use App\Monitoring\MonitoringManager;
+use App\Support\Bandwidth;
+use App\Support\SqlDialect;
+use Carbon\CarbonImmutable;
+use DateTimeZone;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Cache;
-use Throwable;
+use Illuminate\Support\Facades\DB;
 
 /**
- * Payload for the TV wallboard. It reuses DashboardService and BandwidthAnalyticsService
- * (same data, same demo/real rules) and returns only what the screen shows. Nothing
- * sensitive is selected: no IP addresses, no MAC addresses, no SNMP credentials, no accounts.
+ * History of ONE interface over a chosen period, built from stored samples only.
  *
- * The Office Network slides add office-level numbers, and only the names of members who are
- * online now (no hostnames, no IPs, no MACs). Website activity is office-level only: the
- * wallboard never says which member or device visited which site.
+ * Same honesty rules as the dashboard: only samples whose `source` equals the active
+ * driver are used, and demo devices are hidden unless the mock driver is active.
+ * Only samples with a valid rate (status "ok") are drawn; everything else is counted
+ * and reported as data quality, never silently dropped.
  */
-final class TvDashboardService
+final class TrafficHistoryService
 {
-    /** The analytics slide covers the last 7 days. */
-    private const ANALYTICS_RANGE = '7d';
-
-    /** The analytics queries scan days of samples, so they are cached; the live data is not. */
-    private const ANALYTICS_CACHE_SECONDS = 60;
-
-    /** "Online now" changes by the minute, so the live Office Network numbers are cached only briefly. */
-    private const OFFICE_CACHE_SECONDS = 10;
-
-    /** The website report scans seven days of records, so it is cached longer. */
-    private const WEBSITE_CACHE_SECONDS = 60;
-
-    /** Rows that fit on one wallboard slide. */
-    private const OFFICE_LIMIT = 12;
-
-    private const MEMBER_LIMIT = 12;
+    public const MAX_DAYS = 92;
 
     public function __construct(
-        private readonly DashboardService $dashboard,
-        private readonly BandwidthAnalyticsService $analytics,
-        private readonly MonitoringManager $monitoring,
         private readonly SettingsService $settings,
-        private readonly OfficeConnectionService $offices,
-        private readonly ConnectedMemberService $members,
-        private readonly WebsiteActivityService $websites,
+        private readonly MonitoringManager $monitoring,
     ) {}
 
     /**
      * @return array<string, mixed>
      */
-    public function build(): array
-    {
-        $base = $this->dashboard->build('1h');
+    public function build(
+        string $range = DashboardService::DEFAULT_RANGE,
+        ?string $fromDate = null,
+        ?string $toDate = null,
+        ?int $interfaceId = null,
+        ?CarbonImmutable $now = null,
+    ): array {
+        $now ??= CarbonImmutable::now('UTC');
+        $settings = $this->settings->all();
+        $timezone = $this->timezone((string) $settings['timezone']);
         $source = $this->monitoring->driverName();
 
-        $alertCounts = $this->alertCounts($source);
+        [$from, $to, $range] = $this->period($range, $fromDate, $toDate, $now, $timezone);
+        $bucket = $this->bucketSeconds($to->getTimestamp() - $from->getTimestamp());
 
-        return [
-            'generated_at' => $base['generated_at'],
-            'campus_name' => (string) $this->settings->get('campus_name'),
-            'timezone' => (string) $this->settings->get('timezone'),
-            'overall' => $this->overall($base, $alertCounts),
-            'mode' => $base['mode'],
-            'capacity_mbps' => $base['capacity_mbps'],
-            'thresholds' => $base['thresholds'],
-            'collector' => $base['collector'],
-            'latest_measurement_at' => $base['latest_measurement_at'],
-            'wan' => [
-                'configured' => $base['wan']['configured'],
-                'current' => $base['wan']['current'],
+        $options = $this->interfaceOptions($source);
+        $selected = $options->firstWhere('id', $interfaceId)
+            ?? $options->first(fn (NetworkInterface $interface): bool => $interface->role === InterfaceRole::Wan)
+            ?? $options->first();
+
+        $payload = [
+            'range' => $range,
+            'ranges' => array_keys(DashboardService::RANGES),
+            'from' => $from->toIso8601String(),
+            'to' => $to->toIso8601String(),
+            'from_date' => $from->setTimezone($timezone)->format('Y-m-d'),
+            'to_date' => $to->setTimezone($timezone)->format('Y-m-d'),
+            'bucket_seconds' => $bucket,
+            'mode' => ['demo' => $this->monitoring->isDemo(), 'driver' => $source],
+            'thresholds' => [
+                'warning' => (float) $settings['warning_threshold_percent'],
+                'critical' => (float) $settings['critical_threshold_percent'],
             ],
-            'summary' => $base['summary'] === null ? null : [
-                'avg_in_mbps' => $base['summary']['avg_in_mbps'],
-                'avg_out_mbps' => $base['summary']['avg_out_mbps'],
-                'peak_in_mbps' => $base['summary']['peak_in_mbps'],
-                'peak_out_mbps' => $base['summary']['peak_out_mbps'],
-                'avg_utilization_percent' => $base['summary']['avg_utilization_percent'],
-                'peak_utilization_percent' => $base['summary']['peak_utilization_percent'],
-            ],
-            'history' => array_map(static fn (array $point): array => [
-                't' => $point['t'],
-                'in_mbps' => $point['in_mbps'],
-                'out_mbps' => $point['out_mbps'],
-            ], $base['history']),
-            'devices' => [
-                ...$base['devices'],
-                'list' => $this->devices($source),
-            ],
-            'alerts' => [
-                ...$alertCounts,
-                'list' => $this->openAlerts($source),
-            ],
-            'events' => $this->events($source),
-            'analytics' => $this->analytics($source),
-            'office_network' => $this->officeNetwork(),
+            'interfaces' => $options->map(fn (NetworkInterface $interface): array => [
+                'id' => $interface->id,
+                'name' => $interface->name,
+                'device' => $interface->device?->name,
+                'role' => $interface->role->label(),
+                'is_wan' => $interface->role === InterfaceRole::Wan,
+            ])->values()->all(),
+            'selected' => null,
+            'points' => [],
+            'summary' => null,
+            'transferred' => null,
+            'quality' => $this->quality([]),
         ];
-    }
 
-    /**
-     * Slides 3 to 5 of the wallboard. If anything fails the wallboard keeps working and
-     * simply has no Office Network slides (null).
-     *
-     * @return array<string, mixed>|null
-     */
-    private function officeNetwork(): ?array
-    {
-        try {
-            $live = Cache::remember(
-                'tv-display:office-network',
-                self::OFFICE_CACHE_SECONDS,
-                fn (): array => [
-                    'connections' => $this->connections(),
-                    'members' => $this->connectedMembers(),
-                ],
-            );
-
-            $websites = Cache::remember(
-                'tv-display:office-websites',
-                self::WEBSITE_CACHE_SECONDS,
-                fn (): array => $this->websiteActivity(),
-            );
-        } catch (Throwable $e) {
-            report($e);
-
-            return null;
+        if ($selected === null) {
+            return $payload;
         }
 
-        return [...$live, 'websites' => $websites];
-    }
+        [$capacity, $basis] = $this->capacity($selected, (float) $settings['bandwidth_capacity_mbps']);
 
-    /**
-     * Slide 3: one card per office.
-     *
-     * @return array<string, mixed>
-     */
-    private function connections(): array
-    {
-        $overview = $this->offices->overview();
+        $samples = fn (): QueryBuilder => DB::table('traffic_samples')
+            ->where('network_interface_id', $selected->id)
+            ->where('source', $source)
+            ->whereBetween('sampled_at', [$from, $to]);
 
-        $offices = collect($overview['offices'])
-            ->sortBy([['online_devices', 'desc'], ['name', 'asc']])
-            ->take(self::OFFICE_LIMIT)
-            ->map(static fn (array $office): array => [
-                'id' => $office['id'],
-                'name' => $office['name'],
-                'department' => $office['department'],
-                'members' => $office['members'],
-                'registered_devices' => $office['registered_devices'],
-                'online_devices' => $office['online_devices'],
-                'offline_devices' => $office['offline_devices'],
-                'status' => $office['status'],
-                'last_seen_at' => $office['last_seen_at'],
-            ])
-            ->values()
-            ->all();
+        $series = $this->series($samples, $bucket, $capacity);
 
         return [
-            'source' => $overview['source'],
-            'totals' => $overview['totals'],
-            'offices' => $offices,
+            ...$payload,
+            'selected' => [
+                'id' => $selected->id,
+                'name' => $selected->name,
+                'device' => $selected->device?->name,
+                'role' => $selected->role->label(),
+                'is_wan' => $selected->role === InterfaceRole::Wan,
+                'capacity_mbps' => $capacity,
+                'capacity_basis' => $basis,
+            ],
+            'points' => $series['points'],
+            'summary' => $series['summary'],
+            'transferred' => $this->transferred($samples),
+            'quality' => $this->quality(
+                $samples()->selectRaw('status, COUNT(*) as aggregate')->groupBy('status')->pluck('aggregate', 'status')->all(),
+            ),
         ];
     }
 
     /**
-     * Slide 4: members with a device online right now, one row per member.
-     *
-     * @return array<string, mixed>
+     * @return array{0: CarbonImmutable, 1: CarbonImmutable, 2: string}
      */
-    private function connectedMembers(): array
+    private function period(string $range, ?string $fromDate, ?string $toDate, CarbonImmutable $now, string $timezone): array
     {
-        $onlineQuery = fn () => $this->members->query(['status' => 'online'])->whereNotNull('member_id');
+        if ($range === 'custom' && $fromDate !== null && $toDate !== null) {
+            return [
+                CarbonImmutable::parse($fromDate, $timezone)->startOfDay()->utc(),
+                CarbonImmutable::parse($toDate, $timezone)->endOfDay()->utc(),
+                'custom',
+            ];
+        }
 
-        $membersOnline = (int) $onlineQuery()->distinct()->count('member_id');
+        $range = isset(DashboardService::RANGES[$range]) ? $range : DashboardService::DEFAULT_RANGE;
 
-        /** @var Collection<int, mixed> $sessions */
-        $sessions = $onlineQuery()->orderByDesc('last_seen_at')->limit(300)->get();
+        return [$now->subSeconds(DashboardService::RANGES[$range]['seconds']), $now, $range];
+    }
 
-        $rows = $sessions
-            ->groupBy('member_id')
-            ->map(static function (Collection $group): array {
-                $first = $group->first();
+    /** Longer periods use bigger buckets so a chart never has more than a few hundred points. */
+    private function bucketSeconds(int $spanSeconds): int
+    {
+        return match (true) {
+            $spanSeconds <= 7_200 => 60,
+            $spanSeconds <= 172_800 => 900,
+            $spanSeconds <= 1_209_600 => 3_600,
+            $spanSeconds <= 3_888_000 => 21_600,
+            default => 86_400,
+        };
+    }
 
-                return [
-                    'member_name' => $first->member?->full_name,
-                    'office_name' => $first->office?->name,
-                    'devices' => $group
-                        ->map(static fn ($session): string => $session->registeredDevice?->device_type?->label() ?? 'Device')
-                        ->unique()
-                        ->values()
-                        ->all(),
-                    'device_count' => $group->count(),
-                    'last_seen_at' => $group->max('last_seen_at')?->toIso8601String(),
-                ];
-            })
-            ->filter(static fn (array $row): bool => $row['member_name'] !== null)
-            ->sortBy('member_name', SORT_NATURAL | SORT_FLAG_CASE)
+    /**
+     * @return Collection<int, NetworkInterface>
+     */
+    private function interfaceOptions(string $source): Collection
+    {
+        return NetworkInterface::query()
+            ->with('device:id,name')
+            ->monitored()
+            ->whereHas('device', fn (Builder $device) => $device
+                ->when($source !== 'mock', fn (Builder $q) => $q->where('is_demo', false)))
+            ->get()
+            ->sort(fn (NetworkInterface $a, NetworkInterface $b): int => [$a->device?->name, $a->name] <=> [$b->device?->name, $b->name])
             ->values();
-
-        return [
-            'summary' => [...$this->members->summary(), 'members_online' => $membersOnline],
-            'online' => $rows->take(self::MEMBER_LIMIT)->all(),
-        ];
     }
 
     /**
-     * Slide 5: website activity for the last seven days, by office. Nobody is named.
+     * Utilization is measured against the internet capacity for a WAN interface and
+     * against the link speed for any other interface. Without either, none is shown.
      *
-     * @return array<string, mixed>
+     * @return array{0: float|null, 1: string|null}
      */
-    private function websiteActivity(): array
+    private function capacity(NetworkInterface $interface, float $internetCapacity): array
     {
-        $filters = $this->websites->withDefaultRange([]);
-        $summary = $this->websites->summary($filters);
-        $sources = collect($this->websites->sources());
-
-        return [
-            'from' => $filters['from'],
-            'to' => $filters['to'],
-            'has_data' => $summary['records'] > 0,
-            'summary' => $summary,
-            'top_domains' => array_slice($this->websites->topDomains($filters), 0, 8),
-            'by_office' => array_slice($this->websites->byOffice($filters), 0, 6),
-            'trend' => $this->websites->trend($filters),
-            'source' => [
-                'enabled' => $sources->contains('is_enabled', true),
-                'last_run_at' => $sources->pluck('last_run_at')->filter()->max(),
-            ],
-        ];
-    }
-
-    /**
-     * Slide 2 of the wallboard. If the analytics cannot be built, the wallboard keeps
-     * working and simply has no analytics slide (null), instead of failing as a whole.
-     *
-     * @return array<string, mixed>|null
-     */
-    private function analytics(string $source): ?array
-    {
-        try {
-            $data = Cache::remember(
-                'tv-display:analytics:'.$source.':'.self::ANALYTICS_RANGE,
-                self::ANALYTICS_CACHE_SECONDS,
-                fn (): array => $this->analytics->build(self::ANALYTICS_RANGE),
-            );
-        } catch (Throwable $e) {
-            report($e);
-
-            return null;
+        if ($interface->role === InterfaceRole::Wan) {
+            return $internetCapacity > 0 ? [$internetCapacity, 'internet_capacity'] : [null, null];
         }
 
-        return [
-            'range' => $data['range'],
-            'days' => $data['days'],
-            'to' => $data['to'],
-            'wan' => ['configured' => $data['wan']['configured']],
-            'has_data' => $data['has_data'],
-            'summary' => $data['summary'],
-            'hourly' => $data['hourly'],
-            'weekday' => $data['weekday'],
-            'daily' => $data['daily'],
-            'busiest' => $data['busiest'],
-            'top_interfaces' => $data['top_interfaces'],
-        ];
+        if ($interface->speed_mbps !== null && $interface->speed_mbps > 0) {
+            return [(float) $interface->speed_mbps, 'link_speed'];
+        }
+
+        return [null, null];
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @param  callable(): QueryBuilder  $samples
+     * @return array{points: list<array<string, mixed>>, summary: array<string, float|null>|null}
      */
-    private function devices(string $source): array
+    private function series(callable $samples, int $bucket, ?float $capacity): array
     {
-        return $this->dashboard->deviceQuery($source)
-            ->where('is_enabled', true)
-            ->orderBy('name')
-            ->limit(60)
-            // Only display fields are selected, so credentials and IP addresses never leave the database.
-            ->get(['id', 'name', 'device_type', 'location', 'last_status', 'last_successful_poll_at'])
-            ->map(fn ($device): array => [
-                'id' => $device->id,
-                'name' => $device->name,
-                'type' => $device->device_type->label(),
-                'location' => $device->location,
-                'status' => $device->last_status->value,
-                'last_successful_poll_at' => $device->last_successful_poll_at?->toIso8601String(),
-            ])->all();
-    }
+        $bucketSql = SqlDialect::bucket('sampled_at', $bucket);
 
-    /**
-     * @return array{active: int, critical: int, warning: int, unreachable: int, collector_failures: int}
-     */
-    private function alertCounts(string $source): array
-    {
-        $rows = $this->dashboard->alertQuery($source)
-            ->open()
-            ->selectRaw('severity, type, COUNT(*) as aggregate')
-            ->groupBy('severity', 'type')
-            ->toBase()
+        $rows = $samples()
+            ->where('status', SampleStatus::Ok->value)
+            ->selectRaw("{$bucketSql} as bucket, AVG(in_mbps) as avg_in, AVG(out_mbps) as avg_out, MAX(in_mbps) as max_in, MAX(out_mbps) as max_out")
+            ->groupByRaw('bucket')
+            ->orderByRaw('bucket')
             ->get();
 
-        $sum = static fn (callable $match): int => (int) $rows->filter($match)->sum('aggregate');
+        $points = $rows->map(function (object $row) use ($capacity): array {
+            $in = (float) $row->avg_in;
+            $out = (float) $row->avg_out;
+            $peakIn = (float) $row->max_in;
+            $peakOut = (float) $row->max_out;
+
+            return [
+                't' => CarbonImmutable::createFromTimestampUTC((int) $row->bucket)->toIso8601String(),
+                'in_mbps' => round($in, 2),
+                'out_mbps' => round($out, 2),
+                'peak_in_mbps' => round($peakIn, 2),
+                'peak_out_mbps' => round($peakOut, 2),
+                'utilization_percent' => Bandwidth::utilizationPercent($in, $out, $capacity ?? 0.0),
+                'peak_utilization_percent' => Bandwidth::utilizationPercent($peakIn, $peakOut, $capacity ?? 0.0),
+            ];
+        })->values();
+
+        if ($points->isEmpty()) {
+            return ['points' => [], 'summary' => null];
+        }
+
+        $average = $points->pluck('utilization_percent')->filter(fn ($value) => $value !== null);
+        $peak = $points->pluck('peak_utilization_percent')->filter(fn ($value) => $value !== null);
 
         return [
-            'active' => $sum(static fn (object $row): bool => true),
-            'critical' => $sum(static fn (object $row): bool => $row->severity === 'critical'),
-            'warning' => $sum(static fn (object $row): bool => $row->severity === 'warning'),
-            'unreachable' => $sum(static fn (object $row): bool => $row->type === AlertType::DeviceUnreachable->value),
-            'collector_failures' => $sum(static fn (object $row): bool => in_array(
-                $row->type,
-                [AlertType::CollectorFailure->value, AlertType::NoRecentData->value],
-                true,
-            )),
+            'points' => $points->all(),
+            'summary' => [
+                'avg_utilization_percent' => $average->isEmpty() ? null : round((float) $average->avg(), 2),
+                'peak_utilization_percent' => $peak->isEmpty() ? null : (float) $peak->max(),
+                'avg_in_mbps' => round((float) $points->avg('in_mbps'), 2),
+                'avg_out_mbps' => round((float) $points->avg('out_mbps'), 2),
+                'peak_in_mbps' => (float) $points->max('peak_in_mbps'),
+                'peak_out_mbps' => (float) $points->max('peak_out_mbps'),
+            ],
         ];
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * Each valid rate applies for the seconds since the previous poll, so rate x seconds
+     * is the data that moved. Periods without a valid sample are not counted, which makes
+     * the result a lower bound whenever there are gaps.
+     *
+     * @param  callable(): QueryBuilder  $samples
+     * @return array{in_mb: float, out_mb: float}|null
      */
-    private function openAlerts(string $source): array
+    private function transferred(callable $samples): ?array
     {
-        return $this->dashboard->alertQuery($source)
-            ->open()
-            ->with(['device' => fn ($query) => $query->select('id', 'name')])
-            ->latest('triggered_at')
-            ->limit(20)
-            ->get()
-            ->map(fn (NetworkAlert $alert): array => $this->alertRow($alert))
-            ->all();
-    }
+        $row = $samples()
+            ->where('status', SampleStatus::Ok->value)
+            ->whereNotNull('elapsed_seconds')
+            ->selectRaw('SUM(in_mbps * elapsed_seconds) as in_mbit, SUM(out_mbps * elapsed_seconds) as out_mbit')
+            ->first();
 
-    /**
-     * @return list<array<string, mixed>>
-     */
-    private function events(string $source): array
-    {
-        return $this->dashboard->alertQuery($source)
-            ->with(['device' => fn ($query) => $query->select('id', 'name')])
-            ->latest('triggered_at')
-            ->limit(8)
-            ->get()
-            ->map(fn (NetworkAlert $alert): array => $this->alertRow($alert))
-            ->all();
-    }
+        if ($row === null || $row->in_mbit === null) {
+            return null;
+        }
 
-    /**
-     * @return array<string, mixed>
-     */
-    private function alertRow(NetworkAlert $alert): array
-    {
+        // megabits -> megabytes
         return [
-            'id' => $alert->id,
-            'title' => $alert->title,
-            'severity' => $alert->severity->value,
-            'status' => $alert->status->value,
-            'type' => $alert->type instanceof AlertType ? $alert->type->value : (string) $alert->type,
-            'device' => $alert->device?->name,
-            'triggered_at' => $alert->triggered_at->toIso8601String(),
-            'resolved_at' => $alert->resolved_at?->toIso8601String(),
+            'in_mb' => round((float) $row->in_mbit / 8, 2),
+            'out_mb' => round((float) ($row->out_mbit ?? 0) / 8, 2),
         ];
     }
 
     /**
-     * @param  array<string, mixed>  $base
-     * @param  array<string, int>  $alerts
+     * @param  array<string, int|string>  $counts
+     * @return array<string, int>
      */
-    private function overall(array $base, array $alerts): string
+    private function quality(array $counts): array
     {
-        $collector = $base['collector']['status'];
+        $quality = [];
 
-        return match (true) {
-            $collector === 'misconfigured' || $alerts['critical'] > 0 => 'critical',
-            in_array($collector, ['no_devices', 'no_data'], true) => 'unknown',
-            $collector === 'stale'
-                || ($base['wan']['current']['stale'] ?? false)
-                || $alerts['warning'] > 0
-                || $base['devices']['unreachable'] > 0 => 'degraded',
-            default => 'operational',
-        };
+        foreach (SampleStatus::cases() as $status) {
+            $quality[$status->value] = (int) ($counts[$status->value] ?? 0);
+        }
+
+        return $quality;
+    }
+
+    private function timezone(string $name): string
+    {
+        return in_array($name, DateTimeZone::listIdentifiers(), true) ? $name : 'UTC';
     }
 }
