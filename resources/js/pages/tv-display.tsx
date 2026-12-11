@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { TvAnalytics } from '@/components/tv/tv-analytics';
 import { TvChart, type ChartPoint } from '@/components/tv/tv-chart';
+import { TvConnectedMembers, TvOfficeConnections, TvWebsiteActivity } from '@/components/tv/tv-office';
 import {
     AlertsPanel,
     DevicesPanel,
@@ -27,7 +28,7 @@ const PANELS = [
 
 type PanelId = (typeof PANELS)[number]['id'];
 type ViewId = 'overview' | 'traffic' | 'devices';
-type SlideId = 'overview' | 'analytics';
+type SlideId = 'overview' | 'analytics' | 'connections' | 'members' | 'websites';
 type SlideChoice = 'auto' | SlideId;
 type Settings = {
     view: ViewId;
@@ -40,11 +41,15 @@ type Settings = {
 
 const INTERVALS = [3, 5, 10, 15, 30, 60]; // safe limits: never faster than 3 s
 const ROTATIONS = [10, 15, 20, 30, 60]; // seconds each slide stays on screen in auto mode
-const SLIDE_CHOICES: SlideChoice[] = ['auto', 'overview', 'analytics'];
 const SLIDES: { id: SlideId; label: string }[] = [
     { id: 'overview', label: 'Overview' },
     { id: 'analytics', label: 'Analytics' },
+    { id: 'connections', label: 'Office Connections' },
+    { id: 'members', label: 'Connected Members' },
+    { id: 'websites', label: 'Website Activity' },
 ];
+const SLIDE_CHOICES: SlideChoice[] = ['auto', ...SLIDES.map((slide) => slide.id)];
+const SLIDE_LABEL = Object.fromEntries(SLIDES.map((slide) => [slide.id, slide.label])) as Record<SlideId, string>;
 const DEFAULTS: Settings = { view: 'overview', interval: 5, range: 'hour', hidden: [], slide: 'auto', rotate: 10 };
 const STORAGE_KEY = 'campusnet.tv.settings.v2';
 
@@ -189,12 +194,37 @@ export default function TvDisplay({ initial, can_control }: TvPageProps) {
         });
     };
 
-    // Slides: auto mode alternates Overview and Analytics. Analytics only joins the rotation
-    // when there is real analytics data, so an empty slide is never shown on its own.
-    const hasAnalytics = Boolean(data?.analytics?.has_data);
-    const rotation: SlideId[] = hasAnalytics ? ['overview', 'analytics'] : ['overview'];
+    // Slides: auto mode goes through Overview, Analytics, Office Connections, Connected Members and
+    // Website Activity. A slide only joins the rotation when it has real data, so an empty slide is
+    // never shown on its own. (Choosing a slide by hand still shows it, with a short notice.)
+    const office = data?.office_network ?? null;
+    const rotation: SlideId[] = ['overview'];
+
+    if (data?.analytics?.has_data) {
+        rotation.push('analytics');
+    }
+
+    if (office !== null && office.connections.offices.length > 0) {
+        rotation.push('connections');
+    }
+
+    if (office !== null && (office.members.summary.members > 0 || office.members.online.length > 0)) {
+        rotation.push('members');
+    }
+
+    if (office?.websites.has_data) {
+        rotation.push('websites');
+    }
+
     const activeSlide: SlideId = settings.slide === 'auto' ? rotation[tick % rotation.length] : settings.slide;
     const autoRotating = settings.slide === 'auto' && rotation.length > 1 && !paused;
+
+    // The key handler below is registered once, so it reads the current slide through a ref.
+    const slideNav = useRef<{ active: SlideId; order: SlideId[] }>({ active: 'overview', order: ['overview'] });
+
+    useEffect(() => {
+        slideNav.current = { active: activeSlide, order: rotation };
+    });
 
     useEffect(() => {
         if (!autoRotating) {
@@ -257,7 +287,7 @@ export default function TvDisplay({ initial, can_control }: TvPageProps) {
     };
 
     // Remote / keyboard.
-    //   Controls closed:  OK = open the controls · Left/Right/Up = choose the slide
+    //   Controls closed:  OK = open the controls · Left/Right = previous/next slide · Up = auto-rotate
     //   Controls open:    arrows move the focus (left/right inside a row, up/down between rows) · OK presses the button
     //                     · Back/Escape closes
     useEffect(() => {
@@ -308,10 +338,12 @@ export default function TvDisplay({ initial, can_control }: TvPageProps) {
                 return;
             }
 
-            if (event.key === 'ArrowRight') {
-                update({ slide: 'analytics' });
-            } else if (event.key === 'ArrowLeft') {
-                update({ slide: 'overview' });
+            if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+                const { active, order } = slideNav.current;
+                const at = Math.max(0, order.indexOf(active));
+                const delta = event.key === 'ArrowRight' ? 1 : -1;
+
+                update({ slide: order[(at + delta + order.length) % order.length] });
             } else if (event.key === 'ArrowUp') {
                 update({ slide: 'auto' });
             }
@@ -405,6 +437,18 @@ export default function TvDisplay({ initial, can_control }: TvPageProps) {
             return <TvAnalytics data={current} dim={dim} />;
         }
 
+        if (id === 'connections') {
+            return <TvOfficeConnections data={current} dim={dim} skewMs={skewMs} />;
+        }
+
+        if (id === 'members') {
+            return <TvConnectedMembers data={current} dim={dim} skewMs={skewMs} />;
+        }
+
+        if (id === 'websites') {
+            return <TvWebsiteActivity data={current} dim={dim} skewMs={skewMs} />;
+        }
+
         return (
             <>
                 <KpiRow data={current} dim={dim} />
@@ -486,7 +530,7 @@ export default function TvDisplay({ initial, can_control }: TvPageProps) {
                 {/* Which slide is showing. It sits in the bottom padding, so it never shifts the layout. */}
                 {data !== null && (
                     <div aria-hidden="true" className="tv-dots pointer-events-none fixed bottom-[0.4rem] left-1/2 flex -translate-x-1/2 items-center gap-5 text-[0.8rem]">
-                        {SLIDES.map((slide) => (
+                        {SLIDES.filter((slide) => rotation.includes(slide.id) || slide.id === activeSlide).map((slide) => (
                             <span key={slide.id} className={cn('flex items-center gap-1.5', activeSlide === slide.id ? 'text-white' : 'text-white/45')}>
                                 <span className={cn('size-2 rounded-full', activeSlide === slide.id ? 'bg-sky-400' : 'bg-white/30')} />
                                 {slide.label}
@@ -530,7 +574,7 @@ export default function TvDisplay({ initial, can_control }: TvPageProps) {
                         <Row label="Slide">
                             {SLIDE_CHOICES.map((id) => (
                                 <Btn key={id} active={settings.slide === id} onClick={() => update({ slide: id })}>
-                                    {id === 'auto' ? 'Auto-rotate' : id === 'overview' ? 'Overview' : 'Analytics'}
+                                    {id === 'auto' ? 'Auto-rotate' : SLIDE_LABEL[id]}
                                 </Btn>
                             ))}
                         </Row>
