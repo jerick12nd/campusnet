@@ -212,7 +212,7 @@ export default function TvDisplay({ initial, can_control }: TvPageProps) {
         rotation.push('members');
     }
 
-    if (office?.websites.has_data) {
+    if (office !== null && office.websites.has_data) {
         rotation.push('websites');
     }
 
@@ -437,16 +437,19 @@ export default function TvDisplay({ initial, can_control }: TvPageProps) {
             return <TvAnalytics data={current} dim={dim} />;
         }
 
+        // An older server may not send office_network at all. Treat that the same as "unavailable".
+        const withOffice: TvData = { ...current, office_network: current.office_network ?? null };
+
         if (id === 'connections') {
-            return <TvOfficeConnections data={current} dim={dim} skewMs={skewMs} />;
+            return <TvOfficeConnections data={withOffice} dim={dim} skewMs={skewMs} />;
         }
 
         if (id === 'members') {
-            return <TvConnectedMembers data={current} dim={dim} skewMs={skewMs} />;
+            return <TvConnectedMembers data={withOffice} dim={dim} skewMs={skewMs} />;
         }
 
         if (id === 'websites') {
-            return <TvWebsiteActivity data={current} dim={dim} skewMs={skewMs} />;
+            return <TvWebsiteActivity data={withOffice} dim={dim} skewMs={skewMs} />;
         }
 
         return (
